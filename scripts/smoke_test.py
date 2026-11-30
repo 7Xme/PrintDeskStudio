@@ -330,6 +330,33 @@ def check_topic_api() -> None:
         thread.join(timeout=3)
 
 
+def check_topic_worker_guard() -> None:
+    """A deleted QThread must not crash the Topics tab when it is inspected."""
+    import shiboken6
+    from PySide6.QtCore import QThread
+
+    from printdesk.config import Settings
+    from printdesk.ui.topic_tab import TopicTab
+
+    class QuickThread(QThread):
+        def run(self) -> None:
+            return
+
+    tab = TopicTab(Settings())
+    worker = QuickThread()
+    worker.start()
+    worker.wait()
+    tab.print_worker = worker
+    delete = getattr(shiboken6, "delete", None)
+    if delete is not None:
+        delete(worker)
+    # This used to raise: libshiboken: Internal C++ object already deleted.
+    tab._set_busy(False)
+    assert tab._worker_running(tab.print_worker) is False
+    tab.print_worker = None
+    print("  topic worker guard: deleted worker handled safely")
+
+
 def main() -> int:
     print("PrintDesk Studio smoke test")
     with tempfile.TemporaryDirectory(prefix="printdesk_smoke_") as raw:
@@ -342,6 +369,7 @@ def main() -> int:
         check_docx(folder / "docs")
         check_parsing()
         check_topic_api()
+        check_topic_worker_guard()
     print("ALL CHECKS PASSED")
     return 0
 

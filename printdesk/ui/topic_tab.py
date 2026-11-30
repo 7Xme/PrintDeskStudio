@@ -561,9 +561,25 @@ class TopicTab(QWidget):
         else:
             self.printer_hint.setText(name)
 
+    @staticmethod
+    def _worker_running(worker) -> bool:
+        """``isRunning()`` that tolerates a worker deleted by ``deleteLater``."""
+        if worker is None:
+            return False
+        try:
+            return worker.isRunning()
+        except RuntimeError:
+            # shiboken raises once Qt has destroyed the underlying C++ object.
+            return False
+
+    def _forget_worker(self, name: str, worker) -> None:
+        """Drop a stale worker reference before Qt deletes the C++ object."""
+        if getattr(self, name) is worker:
+            setattr(self, name, None)
+
     def _update_actions(self) -> None:
         has_doc = self.current_doc is not None and self.current_path is not None
-        busy = self._busy_flag or bool(self.print_worker and self.print_worker.isRunning())
+        busy = self._busy_flag or self._worker_running(self.print_worker)
         self.open_button.setEnabled(has_doc and not busy)
         self.print_button.setEnabled(has_doc and not busy)
         self.reveal_button.setEnabled(has_doc)
@@ -633,6 +649,7 @@ class TopicTab(QWidget):
         worker.completed.connect(self._on_completed)
         worker.failed.connect(self._on_failed)
         worker.cancelled.connect(self._on_cancelled)
+        worker.finished.connect(lambda w=worker: self._forget_worker("worker", w))
         worker.finished.connect(worker.deleteLater)
         self.worker = worker
         self._set_busy(True)
@@ -659,7 +676,7 @@ class TopicTab(QWidget):
             self._skip_library = False
 
     def cancel_generation(self) -> None:
-        if self.worker and self.worker.isRunning():
+        if self._worker_running(self.worker):
             self.worker.cancel()
             self.cancel_button.setEnabled(False)
             self.cancel_button.setText(t("Cancelling…", "جارٍ الإلغاء…"))
@@ -765,12 +782,8 @@ class TopicTab(QWidget):
     def open_in_word(self) -> None:
         if self.current_path is None or not self.current_path.is_file():
             return
-        try:
-            if self.open_worker is not None and self.open_worker.isRunning():
-                return
-        except RuntimeError:
-            # Previous worker's C++ object was already deleted.
-            self.open_worker = None
+        if self._worker_running(self.open_worker):
+            return
         self.banner.show_message(
             t("Opening the document in Word…", "جارٍ فتح المستند في Word…"), "info"
         )
@@ -779,6 +792,7 @@ class TopicTab(QWidget):
         worker.failed.connect(
             lambda message: self.banner.show_message(message, "error")
         )
+        worker.finished.connect(lambda w=worker: self._forget_worker("open_worker", w))
         worker.finished.connect(worker.deleteLater)
         self.open_worker = worker
         worker.start()
@@ -801,7 +815,7 @@ class TopicTab(QWidget):
     def print_document(self) -> None:
         if self.current_path is None or not self.current_path.is_file():
             return
-        if self.print_worker is not None and self.print_worker.isRunning():
+        if self._worker_running(self.print_worker):
             return
         printer = self.printer_combo.currentData() or ""
         if not printer:
@@ -848,6 +862,7 @@ class TopicTab(QWidget):
         worker.completed.connect(self._on_print_done)
         worker.failed.connect(self._on_print_failed)
         worker.cancelled.connect(self._on_print_cancelled)
+        worker.finished.connect(lambda w=worker: self._forget_worker("print_worker", w))
         worker.finished.connect(worker.deleteLater)
         self.print_worker = worker
         self.print_button.setEnabled(False)
@@ -959,10 +974,11 @@ class TopicTab(QWidget):
     def shutdown(self) -> None:
         self._sync_settings()
         for worker in (self.worker, self.print_worker, self.open_worker):
+            if not self._worker_running(worker):
+                continue
             try:
-                if worker is not None and worker.isRunning():
-                    worker.cancel()
-                    worker.wait(7000)
+                worker.cancel()
+                worker.wait(7000)
             except RuntimeError:
-                # Qt may have already deleted the C++ object during shutdown.
+                # Qt may delete the C++ object while we are shutting down.
                 pass
