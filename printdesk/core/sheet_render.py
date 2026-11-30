@@ -80,6 +80,11 @@ def compute_cells(
     margin = opts.margin_mm * MM_TO_PT
     gap = opts.gap_mm * MM_TO_PT
     grid_count = max(1, min(9, opts.per_sheet))
+    if grid_count == 1:
+        # Single-image mode: the picture owns the whole sheet.  Margins,
+        # gaps and grid geometry do not apply; the Fit/Fill choice still
+        # decides whether the whole image is shown or cropped to the edges.
+        return [QRectF(0.0, 0.0, page_w, page_h)], 1, 1
     cols, rows = choose_grid(grid_count, page_w, page_h, opts.margin_mm, opts.gap_mm, aspect)
     avail_w = page_w - 2 * margin
     avail_h = page_h - 2 * margin
@@ -163,7 +168,8 @@ def draw_page_content(
             painter.drawRect(cell)
             painter.setBrush(Qt.BrushStyle.NoBrush)
 
-        if opts.cut_guides:
+        if opts.cut_guides and opts.per_sheet > 1:
+            # A full-page image has nothing to cut around.
             guide = QPen(GUIDE_COLOR, 0.45)
             guide.setStyle(Qt.PenStyle.DashLine)
             painter.setPen(guide)

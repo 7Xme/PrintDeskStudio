@@ -192,6 +192,7 @@ class ImageTab(QWidget):
         layout_card = SectionCard("Sheet layout", "تنسيق الصفحة", "grid")
         self.per_sheet = SegmentedControl(
             [
+                ("1", "1", "١"),
                 ("2", "2", "٢"),
                 ("4", "4", "٤"),
                 ("6", "6", "٦"),
@@ -204,8 +205,8 @@ class ImageTab(QWidget):
             "Images per sheet",
             "عدد الصور في الصفحة",
             self.per_sheet,
-            "2 = 1×2 or 2×1 · 4 = 2×2 · 6 = 2×3 · 9 = 3×3",
-            "٢ = ١×٢ أو ٢×١ · ٤ = ٢×٢ · ٦ = ٢×٣ · ٩ = ٣×٣",
+            "1 = full-page image · 2 = 1×2 or 2×1 · 4 = 2×2 · 6 = 2×3 · 9 = 3×3",
+            "١ = صورة كاملة الصفحة · ٢ = ١×٢ أو ٢×١ · ٤ = ٢×٢ · ٦ = ٢×٣ · ٩ = ٣×٣",
         )
 
         self.paper_combo = QComboBox()
