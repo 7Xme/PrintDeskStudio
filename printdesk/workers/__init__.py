@@ -270,6 +270,51 @@ class PrintWorker(BaseWorker):
         self.completed.emit(pages, note)
 
 
+class SheetPngWorker(BaseWorker):
+    """Render the selected sheets to PNG files for the native print dialog."""
+
+    progress = Signal(int, int, str)
+    completed = Signal(list)             # list[str] PNG paths
+
+    def __init__(
+        self,
+        *,
+        options: SheetOptions,
+        image_paths: list[str],
+        aspects: list[float],
+        out_dir: str | Path,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.options = options
+        self.image_paths = list(image_paths)
+        self.aspects = list(aspects)
+        self.out_dir = Path(out_dir)
+
+    def work(self) -> None:
+        from ..core import sheet_render
+
+        def on_page(page: int, total: int) -> None:
+            self.progress.emit(page, total, f"Preparing page {page} / {total}…")
+
+        try:
+            paths = sheet_render.save_page_pngs(
+                self.image_paths,
+                self.options,
+                self.aspects,
+                self.out_dir,
+                on_page=on_page,
+                cancel=self.is_cancelled,
+            )
+        except sheet_render.PrintError as exc:
+            if str(exc) == "Cancelled":
+                raise WorkerCancelled() from exc
+            raise
+        if self.is_cancelled():
+            raise WorkerCancelled()
+        self.completed.emit([str(path) for path in paths])
+
+
 class OpenDocWorker(BaseWorker):
     """Open a .docx in Word (COM can take a few seconds)."""
 

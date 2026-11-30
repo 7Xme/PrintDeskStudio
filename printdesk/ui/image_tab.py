@@ -6,10 +6,13 @@ import datetime as dt
 from pathlib import Path
 
 from PySide6.QtCore import QPoint, Qt, QTimer, Signal
-from PySide6.QtGui import QKeySequence, QPixmap, QShortcut
+from PySide6.QtGui import QKeySequence, QPageLayout, QPageSize, QPixmap, QShortcut
+from PySide6.QtPrintSupport import QPrintDialog, QPrinter
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
+    QDialog,
     QDoubleSpinBox,
     QFileDialog,
     QFrame,
@@ -35,9 +38,9 @@ from ..i18n import t, translator
 from ..workers import (
     PdfExportWorker,
     PreviewRenderWorker,
-    PrintWorker,
     SaveImagesWorker,
     SearchWorker,
+    SheetPngWorker,
 )
 from .icons import line_icon
 from .preview_dialog import ImageViewerDialog, SheetPreviewDialog
@@ -65,7 +68,7 @@ class ImageTab(QWidget):
         self.cards: dict[int, ImageCard] = {}
         self.session_dir: Path | None = None
         self.worker: SearchWorker | None = None
-        self.print_worker: PrintWorker | None = None
+        self.print_worker: SheetPngWorker | None = None
         self.pdf_worker: PdfExportWorker | None = None
         self.preview_worker: PreviewRenderWorker | None = None
         self.library_worker: SaveImagesWorker | None = None
@@ -75,6 +78,8 @@ class ImageTab(QWidget):
         self._query = ""
         self._library_pending = False
         self._closing = False
+        self._print_active = False
+        self._print_session: Path | None = None
 
         self._preview_timer = QTimer(self)
         self._preview_timer.setSingleShot(True)
@@ -537,7 +542,8 @@ class ImageTab(QWidget):
 
     def _printing(self) -> bool:
         return bool(
-            (self.print_worker and self.print_worker.isRunning())
+            self._print_active
+            or (self.print_worker and self.print_worker.isRunning())
             or (self.pdf_worker and self.pdf_worker.isRunning())
         )
 
@@ -1026,53 +1032,121 @@ class ImageTab(QWidget):
                 t("Select at least one image to print.", "حدّد صورة واحدة على الأقل للطباعة."), "warning"
             )
             return
-        opts = self.current_options()
-        if not opts.printer:
+        if not (self.current_options().printer or printers.default_printer()):
             self.banner.show_message(
-                t("No printer is selected. Refresh the printer list in the left panel.",
-                  "لم يتم اختيار طابعة. حدّث قائمة الطابعات في اللوحة اليسرى."),
+                t(
+                    "No printer is installed. Add one in Windows Settings first.",
+                    "لا توجد طابعة مثبتة. أضف طابعة من إعدادات Windows أولاً.",
+                ),
                 "error",
             )
-            return
-
-        pages = sheet_render.total_pages(len(items), opts.per_sheet)
-        details = (
-            f"{len(items)} " + t("images", "صورة") + f" · {pages} " + t("sheet(s)", "صفحة") + "\n"
-            + opts.describe(self.settings.ui_language) + "\n"
-            + t("Printer: ", "الطابعة: ") + opts.printer
-        )
-        box = QMessageBox(self)
-        box.setWindowTitle(t("Confirm print", "تأكيد الطباعة"))
-        box.setIcon(QMessageBox.Icon.Question)
-        box.setText(
-            t("Send the selected sheets to the printer?", "إرسال الصفحات المحددة إلى الطابعة؟")
-        )
-        box.setInformativeText(details)
-        print_btn = box.addButton(t("Print", "طباعة"), QMessageBox.ButtonRole.AcceptRole)
-        box.addButton(t("Cancel", "إلغاء"), QMessageBox.ButtonRole.RejectRole)
-        box.exec()
-        if box.clickedButton() != print_btn:
             return
 
         self._sync_settings()
         self.settings.save()
         self._save_selected_to_library()
-        worker = PrintWorker(
-            kind="images",
+
+        # A new print replaces the previous PNG session.
+        self._cleanup_print_session()
+        session = paths.new_session_dir("print")
+        self._print_session = session
+        opts = self.current_options()
+
+        worker = SheetPngWorker(
             options=opts,
             image_paths=[item.path for item in items],
             aspects=[item.aspect for item in items],
-            mono=opts.is_mono,
+            out_dir=session,
         )
         worker.progress.connect(self._on_print_progress)
-        worker.completed.connect(self._on_print_done)
+        worker.completed.connect(self._on_png_ready)
         worker.failed.connect(self._on_print_failed)
         worker.cancelled.connect(self._on_print_cancelled)
         worker.finished.connect(worker.deleteLater)
         worker.finished.connect(lambda w=worker: self._forget_worker("print_worker", w))
         self.print_worker = worker
-        self._set_printing(True, t("Preparing the print job…", "جارٍ تجهيز مهمة الطباعة…"))
+        self._print_active = True
+        self._set_printing(
+            True,
+            t(
+                "Preparing the pages as PNG images… The Windows print dialog will open next.",
+                "جارٍ تجهيز الصفحات كصور PNG… ستُفتح نافذة الطباعة في Windows بعدها.",
+            ),
+        )
         worker.start()
+
+    def _on_png_ready(self, png_paths: list) -> None:
+        if self._closing:
+            return
+        if not png_paths:
+            self._on_print_failed(t("No pages were rendered.", "لم يتم تجهيز أي صفحة."))
+            return
+        self._set_printing(
+            True,
+            t(
+                "Choose the printer, then press Preferences → Color if the driver is set to B&W.",
+                "اختر الطابعة، ثم اضغط «تفضيلات» ← «ملون» إذا كانت الطابعة مضبوطة على الأبيض والأسود.",
+            ),
+        )
+        try:
+            result = self._print_pngs_with_dialog([str(path) for path in png_paths])
+        except Exception as exc:  # noqa: BLE001 - show the real driver error
+            self._on_print_failed(str(exc))
+            return
+        if result is None:
+            self._on_print_cancelled()
+            return
+        pages, printer_name = result
+        self._on_print_done(pages, "", printer_name)
+
+    def _print_pngs_with_dialog(self, png_paths: list[str]) -> tuple[int, str] | None:
+        """Show the native Windows print dialog, then print the PNG pages."""
+        opts = self.current_options()
+        printer = QPrinter(QPrinter.PrinterMode.HighResolution)
+        printer.setDocName("PrintDesk Studio")
+        printer.setCreator("PrintDesk Studio")
+        name = opts.printer or printers.default_printer()
+        if name:
+            printer.setPrinterName(name)
+        page_id = QPageSize.PageSizeId.A4 if opts.paper == "A4" else QPageSize.PageSizeId.Letter
+        printer.setPageSize(QPageSize(page_id))
+        printer.setPageOrientation(
+            QPageLayout.Orientation.Landscape
+            if opts.orientation == "landscape"
+            else QPageLayout.Orientation.Portrait
+        )
+        printer.setFullPage(True)
+        # Hint the driver; the user can still change it in Preferences.
+        printer.setColorMode(
+            QPrinter.ColorMode.GrayScale if opts.is_mono else QPrinter.ColorMode.Color
+        )
+
+        dialog = QPrintDialog(printer, self)
+        dialog.setWindowTitle(t("Print", "طباعة"))
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return None
+
+        # Keep whatever the user chose in the driver UI (printer, paper, colour).
+        printer.setFullPage(True)
+        self._set_printing(
+            True, t("Sending the pages to the printer…", "جارٍ إرسال الصفحات إلى الطابعة…")
+        )
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            pages = sheet_render.print_png_files(
+                png_paths, printer, on_page=self._on_png_page
+            )
+        finally:
+            QApplication.restoreOverrideCursor()
+        return pages, printer.printerName() or name
+
+    def _on_png_page(self, page: int, total: int) -> None:
+        self.print_button.setText(f"{page}/{total}")
+        message = t(
+            f"Sending page {page} / {total}…", f"جارٍ إرسال الصفحة {page} / {total}…"
+        )
+        self.banner.show_message(message, "info")
+        self.status_changed.emit(message)
 
     def _set_printing(self, printing: bool, message: str = "") -> None:
         self.print_button.setEnabled(not printing and bool(self.selected))
@@ -1089,16 +1163,18 @@ class ImageTab(QWidget):
     def _on_print_progress(self, page: int, total: int, message: str) -> None:
         self.print_button.setText(f"{page}/{total}")
         localized = t(
-            f"Printing page {page} / {total}…", f"جارٍ طباعة الصفحة {page} / {total}…"
+            f"Preparing page {page} / {total}…", f"جارٍ تجهيز الصفحة {page} / {total}…"
         )
         self.banner.show_message(localized, "info")
         self.status_changed.emit(localized)
 
-    def _on_print_done(self, pages: int, note: str) -> None:
+    def _on_print_done(self, pages: int, note: str = "", printer_name: str = "") -> None:
+        self._print_active = False
         self._set_printing(False)
+        target = printer_name or self.current_options().printer or t("the printer", "الطابعة")
         message = t(
-            f"Sent {pages} sheet(s) to {self.current_options().printer}.",
-            f"تم إرسال {pages} صفحة إلى {self.current_options().printer}.",
+            f"Sent {pages} sheet(s) to {target}.",
+            f"تم إرسال {pages} صفحة إلى {target}.",
         )
         if note:
             message += " " + note
@@ -1107,23 +1183,35 @@ class ImageTab(QWidget):
         self.status_changed.emit(message)
 
     def _on_print_failed(self, message: str) -> None:
+        self._print_active = False
         self._set_printing(False)
         self.banner.show_message(message, "error")
         self.search_status.setText(message)
         self.status_changed.emit(message)
         box = QMessageBox(self)
-        box.setWindowTitle(t("Print failed", "فشلت الطباعة"))
+        box.setWindowTitle(t("Print failed", "تعذرت الطباعة"))
         box.setIcon(QMessageBox.Icon.Warning)
-        box.setText(t("The printer did not accept the job.", "لم تقبل الطابعة المهمة."))
+        box.setText(t("The print job could not be started.", "تعذر بدء مهمة الطباعة."))
         box.setInformativeText(message)
         box.exec()
 
     def _on_print_cancelled(self) -> None:
+        self._print_active = False
         self._set_printing(False)
         self.banner.show_message(
             t("Print job cancelled.", "تم إلغاء مهمة الطباعة."), "warning", 5000
         )
         self.status_changed.emit(t("Print cancelled.", "تم إلغاء الطباعة."))
+
+    def _cleanup_print_session(self) -> None:
+        session = self._print_session
+        self._print_session = None
+        if session is None:
+            return
+        if paths.is_session_dir(session):
+            import shutil
+
+            shutil.rmtree(session, ignore_errors=True)
 
     def export_pdf(self) -> None:
         if self._busy() or self._printing():
@@ -1266,3 +1354,5 @@ class ImageTab(QWidget):
             if paths.is_session_dir(self.session_dir):
                 shutil.rmtree(self.session_dir, ignore_errors=True)
             self.session_dir = None
+        self._print_active = False
+        self._cleanup_print_session()

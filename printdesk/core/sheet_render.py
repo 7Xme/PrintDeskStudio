@@ -213,6 +213,39 @@ def render_page_image(
     return image
 
 
+def save_page_pngs(
+    paths: Sequence[str | Path],
+    opts: SheetOptions,
+    aspects: Sequence[float] | None,
+    out_dir: str | Path,
+    dpi: int = PRINT_DPI,
+    on_page: Callable[[int, int], None] | None = None,
+    cancel: Callable[[], bool] | None = None,
+) -> list[Path]:
+    """Render every sheet to a PNG file in ``out_dir``.
+
+    The files are handed to the native print dialog, so the printer driver
+    (not this app) decides the final colour mode.
+    """
+    if not paths:
+        raise PrintError("No images selected")
+    target_dir = Path(out_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    pages = chunk(list(paths), max(1, opts.per_sheet))
+    saved: list[Path] = []
+    for index, page_paths in enumerate(pages, start=1):
+        if cancel is not None and cancel():
+            raise PrintError("Cancelled")
+        image = render_page_image(page_paths, opts, aspects, dpi=dpi)
+        destination = target_dir / f"page_{index:02d}.png"
+        if not image.save(str(destination), "PNG"):
+            raise PrintError(f"Could not write {destination.name}")
+        saved.append(destination)
+        if on_page is not None:
+            on_page(index, len(pages))
+    return saved
+
+
 # --------------------------------------------------------------------------- #
 # Printer plumbing
 # --------------------------------------------------------------------------- #
@@ -314,6 +347,73 @@ def print_images(
 ) -> int:
     """Send every sheet to the selected printer. Returns the page count."""
     return _run_job(paths, opts, aspects, None, on_page, cancel)
+
+
+def print_png_files(
+    png_paths: Sequence[str | Path],
+    printer: QPrinter,
+    on_page: Callable[[int, int], None] | None = None,
+    cancel: Callable[[], bool] | None = None,
+) -> int:
+    """Print already-rendered page PNGs through a configured ``QPrinter``.
+
+    The printer is the one returned by the native print dialog, so the colour
+    mode chosen by the user in the driver's Preferences window is respected.
+    """
+    if not png_paths:
+        raise PrintError("No pages to print")
+
+    # The page images already contain their own margins.  Full page keeps the
+    # painter origin at the top-left of the paper, so the image maps 1:1.
+    printer.setFullPage(True)
+    painter = QPainter()
+    if not painter.begin(printer):
+        state = getattr(printer, "printerState", lambda: None)()
+        raise PrintError(f"Could not start the print job. Printer state: {state}.")
+    try:
+        resolution = max(72, printer.resolution())
+        rect = printer.pageLayout().paintRectPixels(resolution)
+        if rect.width() <= 0 or rect.height() <= 0:
+            fallback = printer.pageRect(QPrinter.Unit.DevicePixel)
+            rect = QRect(0, 0, max(1, fallback.width()), max(1, fallback.height()))
+
+        for index, path in enumerate(png_paths, start=1):
+            if cancel is not None and cancel():
+                raise PrintError("Cancelled")
+            if index > 1 and not printer.newPage():
+                raise PrintError("The printer rejected a new page (paper size mismatch?)")
+
+            image = QImage(str(path))
+            if image.isNull():
+                raise PrintError(f"Could not read {Path(path).name}")
+
+            # Fit the page image inside the paper without distorting it.
+            image_aspect = image.width() / max(1, image.height())
+            rect_aspect = rect.width() / max(1, rect.height())
+            viewport = rect
+            if image_aspect > rect_aspect:
+                height = max(1, int(round(rect.width() / image_aspect)))
+                viewport = QRect(
+                    rect.x(), rect.y() + (rect.height() - height) // 2, rect.width(), height
+                )
+            elif image_aspect < rect_aspect:
+                width = max(1, int(round(rect.height() * image_aspect)))
+                viewport = QRect(
+                    rect.x() + (rect.width() - width) // 2, rect.y(), width, rect.height()
+                )
+
+            painter.setViewport(viewport)
+            painter.setWindow(QRect(0, 0, image.width(), image.height()))
+            painter.drawImage(0, 0, image)
+            if on_page is not None:
+                on_page(index, len(png_paths))
+    finally:
+        painter.end()
+
+    state = getattr(printer, "printerState", lambda: None)()
+    if state is not None and str(state).lower().endswith("error"):
+        raise PrintError("The printer reported an error. Check paper, toner and the queue.")
+    return len(png_paths)
 
 
 def export_pdf(
