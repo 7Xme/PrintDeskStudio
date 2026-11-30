@@ -27,8 +27,12 @@ building and printing runs in background threads, so the window never freezes.
   margins and gaps, optional thin cut guides.
 - **Exact WYSIWYG preview** of every sheet, rendered with the same geometry as
   the printer.
-- Colour or black & white. B&W is applied in software **and** through the
-  Windows printer driver (`DEVMODE`) when the driver allows it.
+- Colour or black & white. B&W is applied in software while the sheet is
+  rendered, so the PNG pages themselves are already greyscale.
+- Print renders every sheet to a PNG page in the temp folder, then opens the
+  standard Windows print window so you can pick the printer, paper and colour
+  mode (Preferences → Color) before the pages are sent. The temp PNGs are kept
+  until the next print or until the app closes.
 - Print to any installed Windows printer, or export the same sheets to PDF.
 - **Local library:** selected images are copied to `images\<search phrase>\`
   next to the EXE. Searching a similar phrase again loads them instantly

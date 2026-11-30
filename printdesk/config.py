@@ -42,7 +42,7 @@ class Settings:
     printer_name: str = ""
     paper: str = "A4"                     # A4 | Letter
     orientation: str = "portrait"         # portrait | landscape
-    per_sheet: int = 4                    # 2 | 4 | 6 | 9
+    per_sheet: int = 4                    # 1 | 2 | 4 | 6 | 9
     fit: str = "contain"                  # contain | cover
     margin_mm: float = 8.0
     gap_mm: float = 4.0
@@ -73,7 +73,7 @@ class Settings:
         self.search_engine = self.search_engine if self.search_engine in ("auto", "google", "bing") else "auto"
         self.paper = self.paper if self.paper in ("A4", "Letter") else "A4"
         self.orientation = self.orientation if self.orientation in ("portrait", "landscape") else "portrait"
-        self.per_sheet = self.per_sheet if self.per_sheet in (2, 4, 6, 9) else 4
+        self.per_sheet = self.per_sheet if self.per_sheet in (1, 2, 4, 6, 9) else 4
         self.fit = self.fit if self.fit in ("contain", "cover") else "contain"
         self.color_mode = self.color_mode if self.color_mode in ("color", "mono") else "color"
         self.doc_color_mode = self.doc_color_mode if self.doc_color_mode in ("color", "mono") else "color"

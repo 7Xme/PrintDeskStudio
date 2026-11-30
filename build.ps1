@@ -70,37 +70,44 @@ Write-Step "Rendering application icon"
 & $python scripts\make_icon.py
 if ($LASTEXITCODE -ne 0) { throw "Icon generation failed." }
 
-# PyInstaller (and -Clean) deletes dist\PrintDeskStudio, so keep the user's
-# portable images/ and topics/ libraries out of the way and restore them later.
+# PyInstaller writes a fresh build into .build_dist first. Only the EXE and
+# _internal\ are copied over, so the user's portable images\ and topics\
+# libraries are never moved or deleted. That also means a build succeeds while
+# a generated .docx is still open in Word (which locks the topics folder).
 $dist = Join-Path $root "dist\PrintDeskStudio"
+$stage = Join-Path $root ".build_dist"
 $libraryNames = @("images", "topics")
 $libraryBackup = Join-Path $root ".build_library_backup"
-# An interrupted build may have left the user's libraries in the backup folder.
+
+# An older/interrupted build may have left the user's libraries in the backup
+# folder. Put them back before anything else touches dist\.
 if (Test-Path $libraryBackup) {
     Write-Host "    restoring libraries from an interrupted build" -ForegroundColor DarkYellow
     New-Item -ItemType Directory -Force -Path $dist | Out-Null
     foreach ($name in $libraryNames) {
         $stale = Join-Path $libraryBackup $name
-        if (Test-Path $stale) {
-            Move-Item -Path $stale -Destination (Join-Path $dist $name) -Force
+        $target = Join-Path $dist $name
+        if ((Test-Path $stale) -and -not (Test-Path $target)) {
+            Move-Item -Path $stale -Destination $target -Force
         }
     }
     Remove-Item -Path $libraryBackup -Recurse -Force -ErrorAction SilentlyContinue
 }
-if (Test-Path $dist) {
-    New-Item -ItemType Directory -Force -Path $libraryBackup | Out-Null
-    foreach ($name in $libraryNames) {
-        $source = Join-Path $dist $name
-        if (Test-Path $source) {
-            Write-Host "    preserving $name\" -ForegroundColor DarkGray
-            Move-Item -Path $source -Destination (Join-Path $libraryBackup $name) -Force
-        }
-    }
-}
 
 if ($Clean) {
     Write-Step "Cleaning previous build"
-    foreach ($folder in @("build", "dist")) {
+    if (Test-Path $dist) {
+        New-Item -ItemType Directory -Force -Path $libraryBackup | Out-Null
+        foreach ($name in $libraryNames) {
+            $source = Join-Path $dist $name
+            if (Test-Path $source) {
+                Write-Host "    preserving $name\" -ForegroundColor DarkGray
+                Copy-Item -Path $source -Destination (Join-Path $libraryBackup $name) -Recurse -Force
+            }
+        }
+        Remove-Item -Path $dist -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    foreach ($folder in @("build")) {
         if (Test-Path $folder) { Remove-Item -Recurse -Force $folder }
     }
     if (Test-Path "$env:LOCALAPPDATA\pyinstaller") {
@@ -108,17 +115,34 @@ if ($Clean) {
     }
 }
 
+if (Test-Path $stage) { Remove-Item -Path $stage -Recurse -Force -ErrorAction SilentlyContinue }
+
 Write-Step "Running PyInstaller"
-& $python -m PyInstaller --noconfirm --clean PrintDeskStudio.spec
+& $python -m PyInstaller --noconfirm --clean --distpath $stage PrintDeskStudio.spec
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed." }
 
-foreach ($name in $libraryNames) {
-    $backup = Join-Path $libraryBackup $name
-    if (Test-Path $backup) {
-        Move-Item -Path $backup -Destination (Join-Path $dist $name) -Force
-    }
+$staged = Join-Path $stage "PrintDeskStudio"
+if (-not (Test-Path (Join-Path $staged "PrintDeskStudio.exe"))) {
+    throw "PyInstaller finished but $staged\PrintDeskStudio.exe is missing."
 }
+
+Write-Step "Installing the new build"
+New-Item -ItemType Directory -Force -Path $dist | Out-Null
+$internal = Join-Path $dist "_internal"
+if (Test-Path $internal) { Remove-Item -Path $internal -Recurse -Force }
+Copy-Item -Path (Join-Path $staged "PrintDeskStudio.exe") -Destination $dist -Force
+Copy-Item -Path (Join-Path $staged "_internal") -Destination $dist -Recurse -Force
+Remove-Item -Path $stage -Recurse -Force -ErrorAction SilentlyContinue
+
+# Restore libraries that were moved aside for a -Clean build.
 if (Test-Path $libraryBackup) {
+    foreach ($name in $libraryNames) {
+        $backup = Join-Path $libraryBackup $name
+        $target = Join-Path $dist $name
+        if ((Test-Path $backup) -and -not (Test-Path $target)) {
+            Move-Item -Path $backup -Destination $target -Force
+        }
+    }
     Remove-Item -Path $libraryBackup -Recurse -Force -ErrorAction SilentlyContinue
 }
 

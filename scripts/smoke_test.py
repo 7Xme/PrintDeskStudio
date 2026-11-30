@@ -159,6 +159,56 @@ def check_layout(folder: Path, images: list[Path]) -> None:
     print(f"  pdf: {written} page(s), {pdf_path.stat().st_size // 1024} KB")
 
 
+def check_png_pages(folder: Path, images: list[Path]) -> None:
+    """The print flow: render sheets to PNG, then print them via QPrinter."""
+    from PySide6.QtGui import QPageSize
+    from PySide6.QtPdf import QPdfDocument
+    from PySide6.QtPrintSupport import QPrinter
+
+    app = QApplication.instance() or QApplication([])  # noqa: F841
+    aspects = []
+    for path in images:
+        with Image.open(path) as handle:
+            aspects.append(handle.width / handle.height)
+
+    options = SheetOptions(per_sheet=4, paper="A4", orientation="portrait", color_mode="color")
+    pages = sheet_render.save_page_pngs(
+        [str(path) for path in images[:4]], options, aspects[:4], folder / "pages", dpi=110
+    )
+    assert len(pages) == 1, f"expected one page, got {len(pages)}"
+    assert pages[0].is_file() and pages[0].stat().st_size > 0
+    with Image.open(pages[0]) as png:
+        ratio = png.width / png.height
+        assert abs(ratio - 210 / 297) < 0.01, f"not A4 portrait: {png.width}x{png.height}"
+        rgb = png.convert("RGB")
+        samples = [
+            rgb.getpixel((x, y))
+            for x in range(0, rgb.width, 17)
+            for y in range(0, rgb.height, 17)
+        ]
+        colourful = sum(1 for r, g, b in samples if max(r, g, b) - min(r, g, b) > 25)
+        assert colourful > len(samples) // 10, f"colour lost in PNG ({colourful}/{len(samples)})"
+    print(f"  png page: {pages[0].name} ({pages[0].stat().st_size // 1024} KB)")
+
+    pdf_path = folder / "printed.pdf"
+    printer = QPrinter(QPrinter.PrinterMode.HighResolution)
+    printer.setOutputFormat(QPrinter.OutputFormat.PdfFormat)
+    printer.setOutputFileName(str(pdf_path))
+    printer.setPageSize(QPageSize(QPageSize.PageSizeId.A4))
+    printer.setResolution(110)
+    printed = sheet_render.print_png_files([str(path) for path in pages], printer)
+    assert printed == len(pages)
+    assert pdf_path.is_file() and pdf_path.stat().st_size > 1_000
+
+    document = QPdfDocument()
+    document.load(str(pdf_path))
+    assert document.pageCount() == len(pages), document.pageCount()
+    size = document.pagePointSize(0)
+    assert abs(size.width() - 595) < 3 and abs(size.height() - 842) < 3
+    document.close()
+    print(f"  printed png -> pdf: {printed} page(s), {pdf_path.stat().st_size // 1024} KB")
+
+
 def check_parsing() -> None:
     payload = """Here is the JSON you asked for:
 ```json
@@ -214,6 +264,7 @@ def main() -> int:
         print(f"created {len(images)} sample images")
         check_items(folder, images)
         check_layout(folder, images)
+        check_png_pages(folder, images)
         check_docx(folder / "docs")
         check_parsing()
     print("ALL CHECKS PASSED")

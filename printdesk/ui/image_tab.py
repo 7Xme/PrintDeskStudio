@@ -1084,8 +1084,8 @@ class ImageTab(QWidget):
         self._set_printing(
             True,
             t(
-                "Choose the printer, then press Preferences → Color if the driver is set to B&W.",
-                "اختر الطابعة، ثم اضغط «تفضيلات» ← «ملون» إذا كانت الطابعة مضبوطة على الأبيض والأسود.",
+                "Choose the printer in the Windows print window. If the driver is set to black & white, press Preferences and pick Color.",
+                "اختر الطابعة في نافذة الطباعة. إذا كانت الطابعة مضبوطة على الأبيض والأسود، اضغط «تفضيلات» واختر «ملون».",
             ),
         )
         try:
@@ -1100,12 +1100,19 @@ class ImageTab(QWidget):
         self._on_print_done(pages, "", printer_name)
 
     def _print_pngs_with_dialog(self, png_paths: list[str]) -> tuple[int, str] | None:
-        """Show the native Windows print dialog, then print the PNG pages."""
+        """Show the native Windows print dialog, then print the PNG pages.
+
+        The colour mode is deliberately left to the driver: the pages are
+        already rendered in colour (or greyscale), and the user picks the
+        printer and its colour setting in the familiar Windows dialog.  This
+        avoids the driver-private DEVMODE fields that silently forced B&W.
+        """
         opts = self.current_options()
+        name = opts.printer or printers.default_printer()
+
         printer = QPrinter(QPrinter.PrinterMode.HighResolution)
         printer.setDocName("PrintDesk Studio")
         printer.setCreator("PrintDesk Studio")
-        name = opts.printer or printers.default_printer()
         if name:
             printer.setPrinterName(name)
         page_id = QPageSize.PageSizeId.A4 if opts.paper == "A4" else QPageSize.PageSizeId.Letter
@@ -1116,10 +1123,6 @@ class ImageTab(QWidget):
             else QPageLayout.Orientation.Portrait
         )
         printer.setFullPage(True)
-        # Hint the driver; the user can still change it in Preferences.
-        printer.setColorMode(
-            QPrinter.ColorMode.GrayScale if opts.is_mono else QPrinter.ColorMode.Color
-        )
 
         dialog = QPrintDialog(printer, self)
         dialog.setWindowTitle(t("Print", "طباعة"))
