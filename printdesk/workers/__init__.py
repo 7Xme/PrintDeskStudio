@@ -110,8 +110,8 @@ class SearchWorker(BaseWorker):
         self.completed.emit(items, str(self.session_dir))
 
 
-class GeminiWorker(BaseWorker):
-    """Ask Gemini for a topic, then build the .docx in the same thread."""
+class TopicWorker(BaseWorker):
+    """Generate a topic (Gemini automation or AI API), then build the .docx."""
 
     completed = Signal(object, str)      # TopicDoc, docx path
 
@@ -123,6 +123,8 @@ class GeminiWorker(BaseWorker):
         length: str,
         instructions: str,
         output_dir: str | Path,
+        *,
+        source: str = "automation",
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -132,23 +134,38 @@ class GeminiWorker(BaseWorker):
         self.length = length
         self.instructions = instructions
         self.output_dir = Path(output_dir)
+        self.source = source
 
     def work(self) -> None:
         from ..core.docx_builder import build_topic_docx
-        from ..core.gemini import GeminiCancelled, GeminiClient
 
-        client = GeminiClient(
-            self.settings, on_status=self.note, on_log=self.log, cancel=self.is_cancelled
-        )
+        if self.source == "api":
+            from ..core.ai_api import AIAPICancelled, AIAPIClient
+
+            client = AIAPIClient(
+                self.settings, on_status=self.note, on_log=self.log, cancel=self.is_cancelled
+            )
+            cancelled_error = AIAPICancelled
+        else:
+            from ..core.gemini import GeminiCancelled, GeminiClient
+
+            client = GeminiClient(
+                self.settings, on_status=self.note, on_log=self.log, cancel=self.is_cancelled
+            )
+            cancelled_error = GeminiCancelled
+
         try:
-            document: TopicDoc = client.generate(
+            document, raw = client.generate(
                 self.topic, self.language, self.length, self.instructions
-            )[0]
-        except GeminiCancelled as exc:
+            )
+        except cancelled_error as exc:
             raise WorkerCancelled() from exc
 
         if self.is_cancelled():
             raise WorkerCancelled()
+
+        # Keep the actual reply for the "Raw reply" dialog.
+        document.raw_text = raw
 
         self.note("Building the Word document…")
         path = build_topic_docx(
@@ -167,6 +184,11 @@ class GeminiWorker(BaseWorker):
             self.log("warning", f"Could not copy the topic to the local library: {exc}")
         self.log("info", f"Saved document: {path}")
         self.completed.emit(document, str(path))
+
+
+# Old name kept for callers that still import it; the worker now handles both
+# generation sources.
+GeminiWorker = TopicWorker
 
 
 class SaveImagesWorker(BaseWorker):

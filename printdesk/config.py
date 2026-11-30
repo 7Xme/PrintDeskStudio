@@ -59,6 +59,13 @@ class Settings:
     doc_color_mode: str = "color"         # color | mono
     reuse_saved_topics: bool = True       # load topics/<phrase>/ before Gemini
 
+    # --- topic generation source ---------------------------------------- #
+    topic_source: str = "automation"      # automation (Gemini web) | api
+    ai_api_base: str = ""                 # OpenAI-compatible base URL
+    ai_api_key: str = ""
+    ai_model: str = ""
+    ai_timeout_s: int = 120
+
     # --- window ------------------------------------------------------------ #
     window_geometry: str = ""
 
@@ -80,10 +87,15 @@ class Settings:
         self.topic_language = self.topic_language if self.topic_language in ("ar", "fr", "en") else "ar"
         self.topic_length = self.topic_length if self.topic_length in ("short", "standard", "long") else "standard"
         self.topic_mode = self.topic_mode if self.topic_mode in ("open", "print", "preview") else "preview"
+        self.topic_source = (
+            self.topic_source if self.topic_source in ("automation", "api") else "automation"
+        )
         self.default_count = _clamp(self.default_count, 10, 40)
         self.nav_timeout_s = _clamp(self.nav_timeout_s, 10, 180)
         self.image_timeout_s = _clamp(self.image_timeout_s, 5, 120)
         self.gemini_timeout_s = _clamp(self.gemini_timeout_s, 30, 600)
+        self.ai_timeout_s = _clamp(self.ai_timeout_s, 15, 600)
+        self.ai_api_base = self.ai_api_base.strip().rstrip("/")
         self.max_image_mb = _clamp(self.max_image_mb, 1, 60)
         self.min_image_px = _clamp(self.min_image_px, 80, 1200)
         self.margin_mm = max(0.0, min(30.0, float(self.margin_mm)))

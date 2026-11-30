@@ -15,12 +15,14 @@ from PySide6.QtWidgets import (
     QGraphicsDropShadowEffect,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QRadioButton,
     QScrollArea,
+    QSpinBox,
     QStackedWidget,
     QTextBrowser,
     QVBoxLayout,
@@ -32,7 +34,7 @@ from ..config import Settings
 from ..core import library, printers
 from ..core.models import SheetOptions, TopicDoc
 from ..i18n import TOPIC_LANGUAGES, t, translator
-from ..workers import GeminiWorker, OpenDocWorker, PrintWorker
+from ..workers import OpenDocWorker, PrintWorker, TopicWorker
 from .icons import line_icon
 from .preview_html import topic_html
 from .theme import ACCENT, BORDER, TEXT_MUTED
@@ -55,7 +57,7 @@ class TopicTab(QWidget):
         self.current_doc: TopicDoc | None = None
         self.current_path: Path | None = None
         self.raw_text = ""
-        self.worker: GeminiWorker | None = None
+        self.worker: TopicWorker | None = None
         self.print_worker: PrintWorker | None = None
         self.open_worker: OpenDocWorker | None = None
         self._busy_flag = False
@@ -155,6 +157,67 @@ class TopicTab(QWidget):
         self.status_label.setWordWrap(True)
         topic_card.add_widget(self.status_label)
         layout.addWidget(topic_card)
+
+        # -- AI source ----------------------------------------------------- #
+        source_card = SectionCard("AI source", "مصدر الذكاء الاصطناعي", "sparkle")
+        self.source = SegmentedControl(
+            [
+                ("automation", "Gemini browser", "متصفح Gemini"),
+                ("api", "AI API", "واجهة API"),
+            ],
+            self.settings.topic_source,
+        )
+        self.source.changed.connect(self._on_source_changed)
+        source_card.add_field("Write topics with", "كتابة المواضيع باستخدام", self.source)
+
+        self.api_preset_combo = QComboBox()
+        self.api_preset_combo.addItem(t("Custom", "مخصص"), "custom")
+        self.api_preset_combo.addItem("OpenRouter", "openrouter")
+        self.api_preset_combo.addItem(t("Google Gemini API", "واجهة Gemini من Google"), "gemini")
+        self.api_preset_combo.addItem("OpenAI", "openai")
+        self.api_preset_combo.currentIndexChanged.connect(self._on_api_preset)
+
+        self.api_base_edit = QLineEdit()
+        self.api_base_edit.setPlaceholderText("https://openrouter.ai/api/v1")
+        self.api_key_edit = QLineEdit()
+        self.api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.api_key_edit.setPlaceholderText("sk-or-…")
+        self.api_model_edit = QLineEdit()
+        self.api_model_edit.setPlaceholderText("openai/gpt-4o-mini")
+        self.api_timeout_spin = QSpinBox()
+        self.api_timeout_spin.setRange(15, 600)
+        self.api_timeout_spin.setSingleStep(15)
+        self.api_timeout_spin.setSuffix(t(" s", " ث"))
+        self.api_timeout_spin.setValue(self.settings.ai_timeout_s)
+
+        self._api_widgets = [
+            source_card.add_field("Provider preset", "مزوّد جاهز", self.api_preset_combo),
+            source_card.add_field(
+                "API base URL",
+                "رابط الـ API",
+                self.api_base_edit,
+                "OpenAI-compatible URL, without /chat/completions",
+                "رابط متوافق مع OpenAI، بدون /chat/completions",
+            ),
+            source_card.add_field("API key", "مفتاح الـ API", self.api_key_edit),
+            source_card.add_field("Model name", "اسم النموذج", self.api_model_edit),
+            source_card.add_field("Request timeout", "مهلة الطلب", self.api_timeout_spin),
+        ]
+        api_hint = QLabel(
+            t(
+                "Any OpenAI-compatible API works. The key is stored in the app settings on this PC.",
+                "أي API متوافق مع OpenAI يعمل. يُحفظ المفتاح في إعدادات التطبيق على هذا الجهاز.",
+            )
+        )
+        api_hint.setObjectName("Faint")
+        api_hint.setWordWrap(True)
+        self._api_hint_pair = (
+            "Any OpenAI-compatible API works. The key is stored in the app settings on this PC.",
+            "أي API متوافق مع OpenAI يعمل. يُحفظ المفتاح في إعدادات التطبيق على هذا الجهاز.",
+        )
+        self._api_hint_label = api_hint
+        source_card.add_widget(api_hint)
+        layout.addWidget(source_card)
 
         mode_card = SectionCard("Action", "الإجراء", "play")
         self.mode_group = QButtonGroup(self)
@@ -280,9 +343,9 @@ class TopicTab(QWidget):
             "No document yet",
             "لا يوجد مستند بعد",
             "Write a topic on the left, choose a language, then press Generate. "
-            "Gemini writes it and PrintDesk formats a print-ready Word file.",
+            "The AI writes it and PrintDesk formats a print-ready Word file.",
             "اكتب الموضوع على اليسار، اختر اللغة، ثم اضغط «إنشاء». "
-            "يكتب Gemini المحتوى ويجهّز PrintDesk ملف Word جاهزًا للطباعة.",
+            "يكتب الذكاء الاصطناعي المحتوى ويجهّز PrintDesk ملف Word جاهزًا للطباعة.",
         )
         self.stack.addWidget(self.empty_state)
 
@@ -378,6 +441,10 @@ class TopicTab(QWidget):
         self.length_combo.setItemText(0, t("Short — 3 sections", "قصير — ٣ أقسام"))
         self.length_combo.setItemText(1, t("Standard — 5 sections", "متوسط — ٥ أقسام"))
         self.length_combo.setItemText(2, t("Long — 7 sections", "طويل — ٧ أقسام"))
+        self.api_preset_combo.setItemText(0, t("Custom", "مخصص"))
+        self.api_preset_combo.setItemText(2, t("Google Gemini API", "واجهة Gemini من Google"))
+        self.api_timeout_spin.setSuffix(t(" s", " ث"))
+        self._api_hint_label.setText(t(*self._api_hint_pair))
         self.preview_title.setText(t("Document preview", "معاينة المستند"))
         self.raw_button.setText(t("Raw reply", "الرد الخام"))
         self.reveal_button.setText(t("Output folder", "مجلد الحفظ"))
@@ -401,7 +468,27 @@ class TopicTab(QWidget):
         self.instructions_edit.setPlainText(s.topic_instructions)
         self.reuse_local_check.setChecked(s.reuse_saved_topics)
         self.mode_buttons.get(s.topic_mode, self.mode_buttons["preview"]).setChecked(True)
+        self.source.set_silent(s.topic_source)
+        self.api_base_edit.setText(s.ai_api_base)
+        self.api_key_edit.setText(s.ai_api_key)
+        self.api_model_edit.setText(s.ai_model)
+        self.api_timeout_spin.setValue(s.ai_timeout_s)
+        preset = "custom"
+        for key, (base, model) in self._api_presets().items():
+            if base == s.ai_api_base:
+                preset = key
+                break
+        index = self.api_preset_combo.findData(preset)
+        if index >= 0:
+            self.api_preset_combo.setCurrentIndex(index)
+        self._on_source_changed()
         self._on_language_changed()
+
+    @staticmethod
+    def _api_presets() -> dict[str, tuple[str, str]]:
+        from ..core.ai_api import API_PRESETS
+
+        return API_PRESETS
 
     def _sync_settings(self) -> None:
         s = self.settings
@@ -412,6 +499,34 @@ class TopicTab(QWidget):
         s.reuse_saved_topics = self.reuse_local_check.isChecked()
         s.doc_color_mode = self.color.value()
         s.printer_name = self.printer_combo.currentData() or ""
+        s.topic_source = self.source.value()
+        s.ai_api_base = self.api_base_edit.text().strip().rstrip("/")
+        s.ai_api_key = self.api_key_edit.text().strip()
+        s.ai_model = self.api_model_edit.text().strip()
+        s.ai_timeout_s = self.api_timeout_spin.value()
+
+    def _on_source_changed(self, *_args) -> None:
+        is_api = self.source.value() == "api"
+        for widget in self._api_widgets:
+            widget.setVisible(is_api)
+        self._api_hint_label.setVisible(is_api)
+        if is_api:
+            self.status_label.setText(
+                t(
+                    "AI API selected — set the base URL, key and model, then press Generate.",
+                    "تم اختيار واجهة API — اضبط الرابط والمفتاح والنموذج ثم اضغط «إنشاء».",
+                )
+            )
+
+    def _on_api_preset(self, *_args) -> None:
+        key = self.api_preset_combo.currentData() or "custom"
+        preset = self._api_presets().get(key)
+        if preset is None:
+            return
+        base, model = preset
+        self.api_base_edit.setText(base)
+        if not self.api_model_edit.text().strip():
+            self.api_model_edit.setText(model)
 
     def _mode(self) -> str:
         for key, radio in self.mode_buttons.items():
@@ -505,13 +620,14 @@ class TopicTab(QWidget):
             self._finish_document(document, path, local=True)
             return
 
-        worker = GeminiWorker(
+        worker = TopicWorker(
             self.settings,
             topic,
             language,
             self.settings.topic_length,
             self.settings.topic_instructions,
             self.settings.topics_dir,
+            source=self.settings.topic_source,
         )
         worker.status.connect(self._on_status)
         worker.completed.connect(self._on_completed)
@@ -520,18 +636,22 @@ class TopicTab(QWidget):
         worker.finished.connect(worker.deleteLater)
         self.worker = worker
         self._set_busy(True)
-        self.banner.show_message(
-            t(
+        if self.settings.topic_source == "api":
+            banner_text = t(
+                "Asking the AI API to write the topic…",
+                "جارٍ طلب كتابة الموضوع من واجهة الـ API…",
+            )
+        else:
+            banner_text = t(
                 "Opening Gemini and writing the topic… This usually takes 15–40 seconds.",
                 "جارٍ فتح Gemini وكتابة الموضوع… يستغرق عادة ١٥–٤٠ ثانية.",
-            ),
-            "info",
-        )
+            )
+        self.banner.show_message(banner_text, "info")
         self.status_label.setText(t("Starting…", "جارٍ البدء…"))
         worker.start()
 
     def regenerate(self) -> None:
-        """Force a fresh Gemini generation, ignoring the local library."""
+        """Force a fresh AI generation, ignoring the local library."""
         self._skip_library = True
         try:
             self.generate()
@@ -786,7 +906,7 @@ class TopicTab(QWidget):
         if not self.raw_text:
             return
         dialog = QDialog(self)
-        dialog.setWindowTitle(t("Raw Gemini reply", "رد Gemini الخام"))
+        dialog.setWindowTitle(t("Raw AI reply", "رد الذكاء الاصطناعي الخام"))
         dialog.resize(760, 600)
         layout = QVBoxLayout(dialog)
         layout.setContentsMargins(14, 14, 14, 12)

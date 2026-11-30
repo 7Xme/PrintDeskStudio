@@ -41,6 +41,11 @@ building and printing runs in background threads, so the window never freezes.
 
 ### Topics
 - Topic box, language (Arabic / French / English), length and extra instructions.
+- **Choose the writer:** use the Gemini browser automation, or enter any
+  OpenAI-compatible **AI API** (OpenRouter, Google Gemini API, OpenAI, a local
+  server…). For API mode set the base URL, API key and model name in the Topics
+  tab; presets fill in the common values. The same strict JSON prompt and
+  parser are used for both sources.
 - Gemini is driven in a persistent Chrome profile; the reply is forced into a
   strict JSON schema and repaired if the model wraps it in text or cuts it off.
 - **Faster loading:** images on Gemini are skipped by default (the page and the

@@ -10,9 +10,11 @@ every change.
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 # The Windows console defaults to a legacy code page (cp1252 on many systems),
@@ -256,6 +258,78 @@ def check_items(folder: Path, images: list[Path]) -> None:
     print(f"  items: {len(items)} -> {len(chunked)} chunks")
 
 
+def check_topic_api() -> None:
+    """The AI API client against a local OpenAI-compatible mock endpoint."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from printdesk.config import Settings
+    from printdesk.core.ai_api import AIAPIClient, AIAPIError
+
+    article = {
+        "title": "API topic",
+        "language": "ar",
+        "introduction": "مقدمة قصيرة.",
+        "sections": [
+            {"heading": "قسم", "paragraphs": ["فقرة."], "bullet_points": ["أ", "ب"]}
+        ],
+        "conclusion": "خاتمة.",
+    }
+    seen: list[dict] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", 0))
+            seen.append(json.loads(self.rfile.read(length)))
+            assert self.headers.get("Authorization") == "Bearer test-key"
+            content = json.dumps(article, ensure_ascii=False)
+            reply = json.dumps(
+                {"choices": [{"message": {"role": "assistant", "content": content}}]}
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(reply)))
+            self.end_headers()
+            self.wfile.write(reply)
+
+        def log_message(self, *_args) -> None:  # noqa: D102
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        settings = Settings(
+            topic_source="api",
+            ai_api_base=f"http://127.0.0.1:{server.server_port}",
+            ai_api_key="test-key",
+            ai_model="test-model",
+            ai_timeout_s=20,
+        )
+        document, _raw = AIAPIClient(settings).generate("كرة القدم", "ar", "short", "")
+        assert document.title == "API topic"
+        assert document.language == "ar"
+        assert len(document.sections) == 1
+        assert seen and seen[0]["model"] == "test-model"
+        print(f"  ai api: {document.summary()}")
+
+        no_key = Settings(
+            topic_source="api",
+            ai_api_base=f"http://127.0.0.1:{server.server_port}",
+            ai_api_key="",
+            ai_model="test-model",
+        )
+        try:
+            AIAPIClient(no_key).generate("topic", "en", "short", "")
+        except AIAPIError as exc:
+            assert "API key" in str(exc)
+        else:
+            raise AssertionError("missing API key was not reported")
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3)
+
+
 def main() -> int:
     print("PrintDesk Studio smoke test")
     with tempfile.TemporaryDirectory(prefix="printdesk_smoke_") as raw:
@@ -267,6 +341,7 @@ def main() -> int:
         check_png_pages(folder, images)
         check_docx(folder / "docs")
         check_parsing()
+        check_topic_api()
     print("ALL CHECKS PASSED")
     return 0
 
