@@ -1,0 +1,36 @@
+# UTF-8
+#
+# PyInstaller version resource for PrintDeskStudio.exe
+#
+VSVersionInfo(
+  ffi=FixedFileInfo(
+    filevers=(1, 0, 0, 0),
+    prodvers=(1, 0, 0, 0),
+    mask=0x3F,
+    flags=0x0,
+    OS=0x40004,
+    fileType=0x1,
+    subtype=0x0,
+    date=(0, 0)
+  ),
+  kids=[
+    StringFileInfo(
+      [
+        StringTable(
+          '040904B0',
+          [
+            StringStruct('CompanyName', 'PrintDesk'),
+            StringStruct('FileDescription', 'PrintDesk Studio — print shop automation'),
+            StringStruct('FileVersion', '1.0.0.0'),
+            StringStruct('InternalName', 'PrintDeskStudio'),
+            StringStruct('LegalCopyright', 'Copyright © 2026'),
+            StringStruct('OriginalFilename', 'PrintDeskStudio.exe'),
+            StringStruct('ProductName', 'PrintDesk Studio'),
+            StringStruct('ProductVersion', '1.0.0.0')
+          ]
+        )
+      ]
+    ),
+    VarFileInfo([VarStruct('Translation', [1033, 1200])])
+  ]
+)

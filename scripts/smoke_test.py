@@ -1,0 +1,224 @@
+"""Offline smoke test: layout rendering, PDF export, docx building, parsing.
+
+Run with the project virtualenv::
+
+    .\\.venv\\Scripts\\python.exe scripts\\smoke_test.py
+
+It never touches the network or a real printer, so it is safe to run after
+every change.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+# The Windows console defaults to a legacy code page (cp1252 on many systems),
+# which cannot print the Arabic file names generated below. Force UTF-8 output
+# so this self-test is reliable from PowerShell, cmd and build.ps1 alike.
+for stream in (sys.stdout, sys.stderr):
+    if hasattr(stream, "reconfigure"):
+        stream.reconfigure(encoding="utf-8", errors="replace")
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from PIL import Image  # noqa: E402
+from PySide6.QtWidgets import QApplication  # noqa: E402
+
+from printdesk.core import sheet_render  # noqa: E402
+from printdesk.core.docx_builder import build_topic_docx  # noqa: E402
+from printdesk.core.models import ImageItem, Section, SheetOptions, TopicDoc  # noqa: E402
+from printdesk.core.topic_parse import topic_from_text  # noqa: E402
+from printdesk.ui.preview_html import topic_html  # noqa: E402
+
+SAMPLES = {
+    "ar": {
+        "title": "كرة القدم",
+        "introduction": "كرة القدم من أشهر الرياضات في العالم، ويحبها الملايين.",
+        "sections": [
+            Section(
+                heading="تاريخ اللعبة",
+                paragraphs=["نشأت كرة القدم الحديثة في إنجلترا خلال القرن التاسع عشر."],
+                bullet_points=["قوانين موحدة", "انتشار سريع"],
+            ),
+            Section(
+                heading="فوائد الرياضة",
+                paragraphs=["تُحسّن اللياقة البدنية وتُقوّي روح الفريق."],
+                bullet_points=[],
+            ),
+        ],
+        "conclusion": "تبقى كرة القدم رياضة تجمع الشعوب وتُلهم الأجيال.",
+    },
+    "fr": {
+        "title": "L'intelligence artificielle",
+        "introduction": "L'intelligence artificielle transforme notre quotidien.",
+        "sections": [
+            Section(
+                heading="Définition",
+                paragraphs=["L'IA regroupe des techniques qui imitent le raisonnement humain."],
+                bullet_points=["Apprentissage automatique", "Traitement du langage"],
+            )
+        ],
+        "conclusion": "L'IA reste un outil puissant qui demande un usage responsable.",
+    },
+    "en": {
+        "title": "The water cycle",
+        "introduction": "Water moves constantly between the oceans, the air and the land.",
+        "sections": [
+            Section(
+                heading="Evaporation",
+                paragraphs=["Heat from the sun turns liquid water into vapour."],
+                bullet_points=["Sunlight", "Temperature"],
+            )
+        ],
+        "conclusion": "The water cycle keeps ecosystems alive and stable.",
+    },
+}
+
+
+def make_images(folder: Path, count: int = 7) -> list[Path]:
+    folder.mkdir(parents=True, exist_ok=True)
+    paths: list[Path] = []
+    colours = [
+        (31, 90, 214),
+        (11, 122, 83),
+        (190, 42, 42),
+        (168, 91, 7),
+        (88, 60, 160),
+        (15, 118, 140),
+        (70, 70, 70),
+    ]
+    for index in range(count):
+        width = 900 + index * 40
+        height = 600 + (index % 3) * 180
+        image = Image.new("RGB", (width, height), colours[index % len(colours)])
+        # Add a light band so "contain" vs "cover" is visibly different.
+        for x in range(0, width, 24):
+            for y in range(0, height, 24):
+                if (x // 24 + y // 24) % 2 == 0:
+                    image.putpixel((x, y), (245, 245, 245))
+        path = folder / f"sample_{index + 1:02d}.jpg"
+        image.save(path, quality=88)
+        paths.append(path)
+    return paths
+
+
+def check_docx(folder: Path) -> None:
+    for language, payload in SAMPLES.items():
+        document = TopicDoc(language=language, **payload)
+        path = build_topic_docx(document, folder, paper="A4")
+        assert path.is_file(), f"missing docx for {language}"
+        size = path.stat().st_size
+        assert size > 6_000, f"docx too small for {language}: {size} bytes"
+        print(f"  docx {language}: {path.name} ({size // 1024} KB)")
+
+        html = topic_html(document)
+        import html as html_module
+
+        assert "<h1" in html and html_module.escape(document.title) in html
+        print(f"  html {language}: {len(html)} chars")
+
+
+def check_layout(folder: Path, images: list[Path]) -> None:
+    app = QApplication.instance() or QApplication([])  # noqa: F841
+    aspects = []
+    for path in images:
+        with Image.open(path) as handle:
+            aspects.append(handle.width / handle.height)
+
+    combos = [
+        (2, "portrait", "contain"),
+        (4, "portrait", "cover"),
+        (6, "landscape", "contain"),
+        (9, "portrait", "contain"),
+    ]
+    for per_sheet, orientation, fit in combos:
+        options = SheetOptions(
+            per_sheet=per_sheet,
+            paper="A4",
+            orientation=orientation,
+            fit=fit,
+            margin_mm=8,
+            gap_mm=4,
+            cut_guides=True,
+        )
+        pages = sheet_render.total_pages(len(images), per_sheet)
+        image = sheet_render.render_page_image(images[:per_sheet], options, aspects[:per_sheet], dpi=70)
+        assert not image.isNull(), f"render failed for {per_sheet}/{orientation}/{fit}"
+        print(f"  render {per_sheet}/sheet {orientation} {fit}: {pages} page(s), {image.width()}x{image.height()}")
+
+    pdf_path = folder / "sheets.pdf"
+    options = SheetOptions(per_sheet=4, paper="A4", orientation="portrait")
+    written = sheet_render.export_pdf(images, options, pdf_path, aspects)
+    assert pdf_path.is_file() and pdf_path.stat().st_size > 10_000
+    print(f"  pdf: {written} page(s), {pdf_path.stat().st_size // 1024} KB")
+
+
+def check_parsing() -> None:
+    payload = """Here is the JSON you asked for:
+```json
+{
+  "title": "Test topic",
+  "language": "en",
+  "introduction": "Intro paragraph.",
+  "sections": [
+    {"heading": "First", "paragraphs": ["One.", "Two."], "bullet_points": ["A", "B"]}
+  ],
+  "conclusion": "Done."
+}
+```
+Trailing commentary that must be ignored.
+"""
+    document = topic_from_text(payload, fallback_language="ar")
+    assert document is not None
+    assert document.title == "Test topic"
+    assert document.language == "en"
+    assert len(document.sections) == 1
+    assert document.sections[0].bullet_points == ["A", "B"]
+    print(f"  parsed: {document.summary()}")
+
+    broken = '{"title": "Partial", "sections": [{"heading": "H", "paragraphs": ["p"]}'
+    recovered = topic_from_text(broken, fallback_language="ar")
+    assert recovered is not None and recovered.title == "Partial"
+    print(f"  repaired: {recovered.summary()}")
+
+
+def check_items(folder: Path, images: list[Path]) -> None:
+    items = [
+        ImageItem(
+            index=index + 1,
+            url=f"https://example.com/{path.name}",
+            path=str(path),
+            thumb=str(path),
+            width=Image.open(path).width,
+            height=Image.open(path).height,
+        )
+        for index, path in enumerate(images)
+    ]
+    chunked = sheet_render.chunk(items, 4)
+    assert len(chunked) == 2
+    assert len(chunked[-1]) == 3
+    print(f"  items: {len(items)} -> {len(chunked)} chunks")
+
+
+def main() -> int:
+    print("PrintDesk Studio smoke test")
+    with tempfile.TemporaryDirectory(prefix="printdesk_smoke_") as raw:
+        folder = Path(raw)
+        images = make_images(folder / "images")
+        print(f"created {len(images)} sample images")
+        check_items(folder, images)
+        check_layout(folder, images)
+        check_docx(folder / "docs")
+        check_parsing()
+    print("ALL CHECKS PASSED")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

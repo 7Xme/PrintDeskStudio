@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Build output
+build/
+dist/
+*.spec.bak
+assets/printdesk.ico
+assets/printdesk.png
+
+# Local logs / temp
+*.log
+.pytest_cache/
