@@ -17,6 +17,29 @@ def _clamp(value: int, low: int, high: int) -> int:
     return max(low, min(high, int(value)))
 
 
+def _clean_fallback_routes(value: Any) -> list[dict[str, str]]:
+    """Keep only valid, unique fallback provider routes."""
+    routes: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    if not isinstance(value, list):
+        return routes
+    for item in value[:20]:
+        if not isinstance(item, dict):
+            continue
+        base = str(item.get("base") or item.get("base_url") or "").strip().rstrip("/")
+        if not base:
+            continue
+        model = str(item.get("model") or "").strip()
+        key = str(item.get("key") or item.get("api_key") or "").strip()
+        label = str(item.get("label") or "").strip()[:80]
+        identity = (base, model)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        routes.append({"label": label, "base": base, "key": key, "model": model})
+    return routes
+
+
 @dataclass
 class Settings:
     # --- general ----------------------------------------------------------- #
@@ -63,8 +86,10 @@ class Settings:
     topic_source: str = "automation"      # automation (Gemini web) | api
     ai_api_base: str = ""                 # OpenAI-compatible base URL
     ai_api_key: str = ""
-    ai_model: str = ""
+    ai_model: str = ""                    # empty / "auto" = best free model
     ai_timeout_s: int = 120
+    ai_fallback_enabled: bool = True      # try fallback providers on failure
+    ai_fallbacks: list[dict[str, str]] = field(default_factory=list)
 
     # --- window ------------------------------------------------------------ #
     window_geometry: str = ""
@@ -96,6 +121,9 @@ class Settings:
         self.gemini_timeout_s = _clamp(self.gemini_timeout_s, 30, 600)
         self.ai_timeout_s = _clamp(self.ai_timeout_s, 15, 600)
         self.ai_api_base = self.ai_api_base.strip().rstrip("/")
+        self.ai_model = self.ai_model.strip()
+        self.ai_fallback_enabled = bool(self.ai_fallback_enabled)
+        self.ai_fallbacks = _clean_fallback_routes(self.ai_fallbacks)
         self.max_image_mb = _clamp(self.max_image_mb, 1, 60)
         self.min_image_px = _clamp(self.min_image_px, 80, 1200)
         self.margin_mm = max(0.0, min(30.0, float(self.margin_mm)))

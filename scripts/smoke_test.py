@@ -330,6 +330,210 @@ def check_topic_api() -> None:
         thread.join(timeout=3)
 
 
+def check_model_ranking() -> None:
+    """The auto-picker must prefer the strongest free chat model."""
+    from printdesk.core.ai_models import ModelInfo, best_free_model, provider_for_base
+
+    models = [
+        ModelInfo(
+            id="paid/very-strong-model",
+            name="Paid",
+            provider="openrouter",
+            base="https://openrouter.ai/api/v1",
+            free=False,
+            context_length=1_000_000,
+            score=999,
+        ),
+        ModelInfo(
+            id="tiny/free-model",
+            name="Tiny",
+            provider="openrouter",
+            base="https://openrouter.ai/api/v1",
+            free=True,
+            context_length=8_192,
+            score=10,
+        ),
+        ModelInfo(
+            id="nvidia/nemotron-3.5-super-vl:free",
+            name="Nemotron",
+            provider="openrouter",
+            base="https://openrouter.ai/api/v1",
+            free=True,
+            context_length=1_000_000,
+            score=140,
+        ),
+    ]
+    best = best_free_model(models)
+    assert best is not None and best.id == "nvidia/nemotron-3.5-super-vl:free", best
+    assert provider_for_base("https://openrouter.ai/api/v1") == "openrouter"
+    assert provider_for_base("https://generativelanguage.googleapis.com/v1beta/openai") == "gemini"
+    print(f"  model ranking: {best.id}")
+
+
+def check_topic_fallback() -> None:
+    """A failing primary provider must fall through to the configured fallback."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from printdesk.config import Settings
+    from printdesk.core.ai_api import AIAPIClient
+
+    article = {
+        "title": "Fallback topic",
+        "language": "en",
+        "introduction": "From the second provider.",
+        "sections": [
+            {"heading": "Section", "paragraphs": ["Body."], "bullet_points": ["A"]}
+        ],
+        "conclusion": "Done.",
+    }
+
+    class FailingHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            self.send_response(503)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"error": {"message": "quota exceeded"}}')
+
+        def log_message(self, *_args) -> None:  # noqa: D102
+            pass
+
+    class GoodHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            assert self.headers.get("Authorization") == "Bearer fallback-key"
+            content = json.dumps(article, ensure_ascii=False)
+            reply = json.dumps(
+                {"choices": [{"message": {"role": "assistant", "content": content}}]}
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(reply)))
+            self.end_headers()
+            self.wfile.write(reply)
+
+        def log_message(self, *_args) -> None:  # noqa: D102
+            pass
+
+    first = ThreadingHTTPServer(("127.0.0.1", 0), FailingHandler)
+    second = ThreadingHTTPServer(("127.0.0.1", 0), GoodHandler)
+    threads = [
+        threading.Thread(target=server.serve_forever, daemon=True)
+        for server in (first, second)
+    ]
+    for thread in threads:
+        thread.start()
+    try:
+        settings = Settings(
+            topic_source="api",
+            ai_api_base=f"http://127.0.0.1:{first.server_port}",
+            ai_api_key="primary-key",
+            ai_model="primary-model",
+            ai_timeout_s=20,
+            ai_fallback_enabled=True,
+            ai_fallbacks=[
+                {
+                    "label": "",
+                    "base": f"http://127.0.0.1:{second.server_port}",
+                    "key": "fallback-key",
+                    "model": "fallback-model",
+                }
+            ],
+        )
+        document, _raw = AIAPIClient(settings).generate("test", "en", "short", "")
+        assert document.title == "Fallback topic", document.title
+        print(f"  fallback: {document.summary()}")
+    finally:
+        for server in (first, second):
+            server.shutdown()
+            server.server_close()
+        for thread in threads:
+            thread.join(timeout=3)
+
+
+def check_auto_model_fallback() -> None:
+    """Auto mode must try the next free model when the best one fails."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from printdesk.config import Settings
+    from printdesk.core.ai_api import AIAPIClient
+
+    article = {
+        "title": "Second model",
+        "language": "en",
+        "introduction": "The backup model answered.",
+        "sections": [
+            {"heading": "Section", "paragraphs": ["Body."], "bullet_points": ["A"]}
+        ],
+        "conclusion": "Done.",
+    }
+    seen: list[str] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            if not self.path.startswith("/models"):
+                self.send_response(404)
+                self.end_headers()
+                return
+            body = json.dumps(
+                {
+                    "data": [
+                        {"id": "best-model", "context_length": 1_000_000},
+                        {"id": "backup-model", "context_length": 262_144},
+                    ]
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", 0))
+            payload = json.loads(self.rfile.read(length))
+            seen.append(payload["model"])
+            if payload["model"] == "best-model":
+                body = b'{"error": {"message": "model is temporarily unavailable"}}'
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            content = json.dumps(article, ensure_ascii=False)
+            body = json.dumps(
+                {"choices": [{"message": {"role": "assistant", "content": content}}]}
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args) -> None:  # noqa: D102
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        settings = Settings(
+            topic_source="api",
+            ai_api_base=f"http://127.0.0.1:{server.server_port}",
+            ai_api_key="test-key",
+            ai_model="auto",
+            ai_timeout_s=20,
+            ai_fallback_enabled=False,
+        )
+        document, _raw = AIAPIClient(settings).generate("test", "en", "short", "")
+        assert document.title == "Second model", document.title
+        assert seen == ["best-model", "backup-model"], seen
+        print(f"  auto model fallback: {document.title} via {seen[-1]}")
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3)
+
+
 def check_topic_worker_guard() -> None:
     """A deleted QThread must not crash the Topics tab when it is inspected."""
     import shiboken6
@@ -369,6 +573,9 @@ def main() -> int:
         check_docx(folder / "docs")
         check_parsing()
         check_topic_api()
+        check_model_ranking()
+        check_topic_fallback()
+        check_auto_model_fallback()
         check_topic_worker_guard()
     print("ALL CHECKS PASSED")
     return 0

@@ -7,6 +7,7 @@ from pathlib import Path
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QButtonGroup,
     QCheckBox,
     QComboBox,
@@ -16,6 +17,8 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
@@ -32,9 +35,15 @@ from PySide6.QtWidgets import (
 from .. import paths
 from ..config import Settings
 from ..core import library, printers
+from ..core.ai_models import (
+    AUTO_MODEL_VALUES,
+    best_free_model,
+    provider_for_base,
+    provider_label,
+)
 from ..core.models import SheetOptions, TopicDoc
-from ..i18n import TOPIC_LANGUAGES, t, translator
-from ..workers import OpenDocWorker, PrintWorker, TopicWorker
+from ..i18n import TOPIC_LANGUAGES, current_language, t, translator
+from ..workers import ModelsWorker, OpenDocWorker, PrintWorker, TopicWorker
 from .icons import line_icon
 from .preview_html import topic_html
 from .theme import ACCENT, BORDER, TEXT_MUTED
@@ -60,6 +69,8 @@ class TopicTab(QWidget):
         self.worker: TopicWorker | None = None
         self.print_worker: PrintWorker | None = None
         self.open_worker: OpenDocWorker | None = None
+        self.models_worker: ModelsWorker | None = None
+        self._fallback_routes: list[dict[str, str]] = []
         self._busy_flag = False
         self._skip_library = False
 
@@ -182,8 +193,42 @@ class TopicTab(QWidget):
         self.api_key_edit = QLineEdit()
         self.api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
         self.api_key_edit.setPlaceholderText("sk-or-…")
-        self.api_model_edit = QLineEdit()
-        self.api_model_edit.setPlaceholderText("openai/gpt-4o-mini")
+
+        self.api_model_combo = QComboBox()
+        self.api_model_combo.setEditable(True)
+        self.api_model_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.api_model_combo.setMinimumContentsLength(20)
+        self.api_model_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        if self.api_model_combo.lineEdit() is not None:
+            self.api_model_combo.lineEdit().setPlaceholderText(
+                t("auto (best free model)", "تلقائي (أفضل نموذج مجاني)")
+            )
+        self._reset_model_choices()
+
+        model_row = QWidget()
+        model_layout = QHBoxLayout(model_row)
+        model_layout.setContentsMargins(0, 0, 0, 0)
+        model_layout.setSpacing(6)
+        model_layout.addWidget(self.api_model_combo, 1)
+        self.fetch_models_button = QPushButton()
+        self.fetch_models_button.setProperty("variant", "ghost")
+        self.fetch_models_button.setIcon(line_icon("refresh", TEXT_MUTED, 15))
+        self.fetch_models_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.fetch_models_button.clicked.connect(self.fetch_models)
+        model_layout.addWidget(self.fetch_models_button)
+
+        self.free_only_check = QCheckBox()
+        self.free_only_check.setChecked(True)
+
+        self.fallback_list = QListWidget()
+        self.fallback_list.setFixedHeight(84)
+        self.fallback_list.setSelectionMode(
+            QAbstractItemView.SelectionMode.SingleSelection
+        )
+        self.fallback_list.itemSelectionChanged.connect(self._update_fallback_buttons)
+
         self.api_timeout_spin = QSpinBox()
         self.api_timeout_spin.setRange(15, 600)
         self.api_timeout_spin.setSingleStep(15)
@@ -200,23 +245,76 @@ class TopicTab(QWidget):
                 "رابط متوافق مع OpenAI، بدون /chat/completions",
             ),
             source_card.add_field("API key", "مفتاح الـ API", self.api_key_edit),
-            source_card.add_field("Model name", "اسم النموذج", self.api_model_edit),
-            source_card.add_field("Request timeout", "مهلة الطلب", self.api_timeout_spin),
+            source_card.add_field(
+                "Model name",
+                "اسم النموذج",
+                model_row,
+                "Leave it on Auto to use the best free model from the provider.",
+                "اتركه على «تلقائي» لاستخدام أفضل نموذج مجاني من المزوّد.",
+            ),
         ]
+        source_card.add_widget(self.free_only_check)
+        self._api_widgets.append(self.free_only_check)
+        self._api_widgets.append(
+            source_card.add_field("Request timeout", "مهلة الطلب", self.api_timeout_spin)
+        )
+        self._api_widgets.append(
+            source_card.add_field(
+                "Fallback providers",
+                "مزوّدو الاحتياط",
+                self.fallback_list,
+                "Tried in this order when the primary provider fails. Configure a provider above, press “Add current”, then configure the next one.",
+                "تُجرَّب بهذا الترتيب عند فشل المزوّد الأساسي. اضبط مزوّدًا بالأعلى واضغط «إضافة الحالي»، ثم اضبط المزوّد التالي.",
+            )
+        )
+
+        fallback_buttons = QWidget()
+        fallback_buttons_layout = QHBoxLayout(fallback_buttons)
+        fallback_buttons_layout.setContentsMargins(0, 0, 0, 0)
+        fallback_buttons_layout.setSpacing(6)
+        self.add_fallback_button = QPushButton()
+        self.add_fallback_button.setProperty("variant", "soft")
+        self.add_fallback_button.clicked.connect(self._on_add_fallback)
+        fallback_buttons_layout.addWidget(self.add_fallback_button, 1)
+        self.remove_fallback_button = QPushButton()
+        self.remove_fallback_button.setProperty("variant", "ghost")
+        self.remove_fallback_button.clicked.connect(self._on_remove_fallback)
+        fallback_buttons_layout.addWidget(self.remove_fallback_button)
+        self.up_fallback_button = QPushButton()
+        self.up_fallback_button.setProperty("variant", "ghost")
+        self.up_fallback_button.clicked.connect(self._on_move_fallback_up)
+        fallback_buttons_layout.addWidget(self.up_fallback_button)
+        self.edit_fallback_button = QPushButton()
+        self.edit_fallback_button.setProperty("variant", "ghost")
+        self.edit_fallback_button.clicked.connect(self._on_edit_fallback)
+        fallback_buttons_layout.addWidget(self.edit_fallback_button)
+        source_card.add_widget(fallback_buttons)
+        self._api_widgets.append(fallback_buttons)
+
+        self.auto_fallback_check = QCheckBox()
+        self.auto_fallback_check.setChecked(True)
+        source_card.add_widget(self.auto_fallback_check)
+        self._api_widgets.append(self.auto_fallback_check)
+
         api_hint = QLabel(
             t(
-                "Any OpenAI-compatible API works. The key is stored in the app settings on this PC.",
-                "أي API متوافق مع OpenAI يعمل. يُحفظ المفتاح في إعدادات التطبيق على هذا الجهاز.",
+                "Any OpenAI-compatible API works. The key is stored in the app settings on this PC. "
+                "Fetch models to list the provider's free models.",
+                "أي API متوافق مع OpenAI يعمل. يُحفظ المفتاح في إعدادات التطبيق على هذا الجهاز. "
+                "استخدم «جلب النماذج» لعرض النماذج المجانية من المزوّد.",
             )
         )
         api_hint.setObjectName("Faint")
         api_hint.setWordWrap(True)
         self._api_hint_pair = (
-            "Any OpenAI-compatible API works. The key is stored in the app settings on this PC.",
-            "أي API متوافق مع OpenAI يعمل. يُحفظ المفتاح في إعدادات التطبيق على هذا الجهاز.",
+            "Any OpenAI-compatible API works. The key is stored in the app settings on this PC. "
+            "Fetch models to list the provider's free models.",
+            "أي API متوافق مع OpenAI يعمل. يُحفظ المفتاح في إعدادات التطبيق على هذا الجهاز. "
+            "استخدم «جلب النماذج» لعرض النماذج المجانية من المزوّد.",
         )
         self._api_hint_label = api_hint
         source_card.add_widget(api_hint)
+        self._api_widgets.append(api_hint)
         layout.addWidget(source_card)
 
         mode_card = SectionCard("Action", "الإجراء", "play")
@@ -445,6 +543,28 @@ class TopicTab(QWidget):
         self.api_preset_combo.setItemText(2, t("Google Gemini API", "واجهة Gemini من Google"))
         self.api_timeout_spin.setSuffix(t(" s", " ث"))
         self._api_hint_label.setText(t(*self._api_hint_pair))
+        self.fetch_models_button.setText(t("Fetch models", "جلب النماذج"))
+        self.fetch_models_button.setToolTip(
+            t(
+                "Fetch the provider's model list and keep the free ones.",
+                "جلب قائمة نماذج المزوّد والاحتفاظ بالمجانية منها.",
+            )
+        )
+        self.api_model_combo.setItemText(
+            0, t("Auto — best free model", "تلقائي — أفضل نموذج مجاني")
+        )
+        self.free_only_check.setText(t("Free models only", "النماذج المجانية فقط"))
+        self.auto_fallback_check.setText(
+            t(
+                "If a provider fails, try the next one automatically",
+                "إذا فشل مزوّد، جرّب المزوّد التالي تلقائيًا",
+            )
+        )
+        self.add_fallback_button.setText(t("Add current", "إضافة الحالي"))
+        self.remove_fallback_button.setText(t("Remove", "إزالة"))
+        self.up_fallback_button.setText(t("Up", "أعلى"))
+        self.edit_fallback_button.setText(t("Edit", "تحرير"))
+        self._refresh_fallback_list()
         self.preview_title.setText(t("Document preview", "معاينة المستند"))
         self.raw_button.setText(t("Raw reply", "الرد الخام"))
         self.reveal_button.setText(t("Output folder", "مجلد الحفظ"))
@@ -471,8 +591,11 @@ class TopicTab(QWidget):
         self.source.set_silent(s.topic_source)
         self.api_base_edit.setText(s.ai_api_base)
         self.api_key_edit.setText(s.ai_api_key)
-        self.api_model_edit.setText(s.ai_model)
+        self._set_model_value(s.ai_model)
         self.api_timeout_spin.setValue(s.ai_timeout_s)
+        self.auto_fallback_check.setChecked(s.ai_fallback_enabled)
+        self._fallback_routes = [dict(route) for route in s.ai_fallbacks]
+        self._refresh_fallback_list()
         preset = "custom"
         for key, (base, model) in self._api_presets().items():
             if base == s.ai_api_base:
@@ -480,7 +603,9 @@ class TopicTab(QWidget):
                 break
         index = self.api_preset_combo.findData(preset)
         if index >= 0:
+            self.api_preset_combo.blockSignals(True)
             self.api_preset_combo.setCurrentIndex(index)
+            self.api_preset_combo.blockSignals(False)
         self._on_source_changed()
         self._on_language_changed()
 
@@ -502,8 +627,10 @@ class TopicTab(QWidget):
         s.topic_source = self.source.value()
         s.ai_api_base = self.api_base_edit.text().strip().rstrip("/")
         s.ai_api_key = self.api_key_edit.text().strip()
-        s.ai_model = self.api_model_edit.text().strip()
+        s.ai_model = self._model_value()
         s.ai_timeout_s = self.api_timeout_spin.value()
+        s.ai_fallback_enabled = self.auto_fallback_check.isChecked()
+        s.ai_fallbacks = [dict(route) for route in self._fallback_routes]
 
     def _on_source_changed(self, *_args) -> None:
         is_api = self.source.value() == "api"
@@ -513,8 +640,8 @@ class TopicTab(QWidget):
         if is_api:
             self.status_label.setText(
                 t(
-                    "AI API selected — set the base URL, key and model, then press Generate.",
-                    "تم اختيار واجهة API — اضبط الرابط والمفتاح والنموذج ثم اضغط «إنشاء».",
+                    "AI API selected — set the base URL and key, keep the model on Auto, then press Generate.",
+                    "تم اختيار واجهة API — اضبط الرابط والمفتاح، واترك النموذج على «تلقائي»، ثم اضغط «إنشاء».",
                 )
             )
 
@@ -525,14 +652,244 @@ class TopicTab(QWidget):
             return
         base, model = preset
         self.api_base_edit.setText(base)
-        if not self.api_model_edit.text().strip():
-            self.api_model_edit.setText(model)
+        self._set_model_value(model)
 
     def _mode(self) -> str:
         for key, radio in self.mode_buttons.items():
             if radio.isChecked():
                 return key
         return "preview"
+
+    # ------------------------------------------------------------------ #
+    # AI model discovery / fallback providers
+    # ------------------------------------------------------------------ #
+    def _reset_model_choices(self) -> None:
+        self.api_model_combo.blockSignals(True)
+        self.api_model_combo.clear()
+        self.api_model_combo.addItem(
+            t("Auto — best free model", "تلقائي — أفضل نموذج مجاني"), "auto"
+        )
+        self.api_model_combo.setCurrentIndex(0)
+        self.api_model_combo.blockSignals(False)
+
+    def _model_value(self) -> str:
+        """Return the model id, or ``auto`` for the automatic choice."""
+        index = self.api_model_combo.currentIndex()
+        text = self.api_model_combo.currentText().strip()
+        if index >= 0 and text == self.api_model_combo.itemText(index):
+            data = self.api_model_combo.itemData(index)
+            if isinstance(data, str) and data.strip():
+                return data.strip()
+        return text or "auto"
+
+    def _set_model_value(self, value: str) -> None:
+        value = (value or "").strip()
+        if not value or value.lower() in AUTO_MODEL_VALUES:
+            index = self.api_model_combo.findData("auto")
+            self.api_model_combo.setCurrentIndex(max(0, index))
+            return
+        index = self.api_model_combo.findData(value)
+        if index < 0:
+            self.api_model_combo.addItem(value, value)
+            index = self.api_model_combo.count() - 1
+        self.api_model_combo.setCurrentIndex(index)
+
+    def _route_label(self, route: dict[str, str]) -> str:
+        provider = provider_for_base(route.get("base", ""))
+        if provider == "custom":
+            host = route.get("base", "").split("//")[-1].split("/")[0]
+            label = host or provider_label(provider, current_language())
+        else:
+            label = provider_label(provider, current_language())
+        model = (route.get("model") or "auto").strip()
+        if model.lower() in AUTO_MODEL_VALUES:
+            model = t("auto", "تلقائي")
+        return f"{label} · {model}"
+
+    def _refresh_fallback_list(self) -> None:
+        if not hasattr(self, "fallback_list"):
+            return
+        selected = self.fallback_list.currentRow()
+        self.fallback_list.blockSignals(True)
+        self.fallback_list.clear()
+        for route in self._fallback_routes:
+            item = QListWidgetItem(self._route_label(route))
+            model = route.get("model") or "auto"
+            item.setToolTip(f"{route.get('base', '')}\nmodel: {model}")
+            self.fallback_list.addItem(item)
+        if 0 <= selected < self.fallback_list.count():
+            self.fallback_list.setCurrentRow(selected)
+        elif self.fallback_list.count():
+            self.fallback_list.setCurrentRow(0)
+        self.fallback_list.blockSignals(False)
+        self._update_fallback_buttons()
+
+    def _update_fallback_buttons(self) -> None:
+        index = self.fallback_list.currentRow()
+        has_selection = index >= 0 and index < len(self._fallback_routes)
+        self.remove_fallback_button.setEnabled(has_selection)
+        self.edit_fallback_button.setEnabled(has_selection)
+        self.up_fallback_button.setEnabled(has_selection and index > 0)
+
+    def _on_add_fallback(self) -> None:
+        base = self.api_base_edit.text().strip().rstrip("/")
+        if not base:
+            self.banner.show_message(
+                t("Enter an API base URL first.", "أدخل رابط الـ API أولًا."), "warning"
+            )
+            return
+        model = self._model_value()
+        route = {
+            "label": "",
+            "base": base,
+            "key": self.api_key_edit.text().strip(),
+            "model": model,
+        }
+        for existing in self._fallback_routes:
+            if existing.get("base") == base and existing.get("model") == model:
+                self.banner.show_message(
+                    t("That provider is already in the list.", "هذا المزوّد موجود في القائمة بالفعل."),
+                    "warning",
+                )
+                return
+        self._fallback_routes.append(route)
+        self._refresh_fallback_list()
+        self.fallback_list.setCurrentRow(len(self._fallback_routes) - 1)
+        self.banner.show_message(
+            t("Fallback provider added.", "تمت إضافة مزوّد الاحتياط."), "success", 5000
+        )
+
+    def _on_remove_fallback(self) -> None:
+        index = self.fallback_list.currentRow()
+        if 0 <= index < len(self._fallback_routes):
+            self._fallback_routes.pop(index)
+            self._refresh_fallback_list()
+
+    def _on_move_fallback_up(self) -> None:
+        index = self.fallback_list.currentRow()
+        if 1 <= index < len(self._fallback_routes):
+            self._fallback_routes[index - 1], self._fallback_routes[index] = (
+                self._fallback_routes[index],
+                self._fallback_routes[index - 1],
+            )
+            self._refresh_fallback_list()
+            self.fallback_list.setCurrentRow(index - 1)
+
+    def _on_edit_fallback(self) -> None:
+        index = self.fallback_list.currentRow()
+        if not (0 <= index < len(self._fallback_routes)):
+            return
+        route = self._fallback_routes.pop(index)
+        self.api_base_edit.setText(route.get("base", ""))
+        self.api_key_edit.setText(route.get("key", ""))
+        self._set_model_value(route.get("model") or "auto")
+        self._refresh_fallback_list()
+        self.banner.show_message(
+            t(
+                "Loaded into the fields above. Press “Add current” when done editing.",
+                "تم التحميل في الحقول أعلاه. اضغط «إضافة الحالي» بعد الانتهاء.",
+            ),
+            "info",
+            7000,
+        )
+
+    def fetch_models(self) -> None:
+        if self._worker_running(self.models_worker):
+            return
+        base = self.api_base_edit.text().strip().rstrip("/")
+        key = self.api_key_edit.text().strip()
+        if not base:
+            self.banner.show_message(
+                t("Enter an API base URL first.", "أدخل رابط الـ API أولًا."), "warning"
+            )
+            return
+        provider = provider_for_base(base)
+        if provider == "gemini" and not key:
+            self.banner.show_message(
+                t(
+                    "Gemini needs an API key to fetch its model list.",
+                    "تحتاج Gemini إلى مفتاح API لجلب قائمة النماذج.",
+                ),
+                "warning",
+            )
+            return
+
+        worker = ModelsWorker(
+            base,
+            key,
+            timeout=min(35, max(15, self.api_timeout_spin.value())),
+            free_only=self.free_only_check.isChecked(),
+        )
+        worker.completed.connect(self._on_models_fetched)
+        worker.failed.connect(self._on_models_failed)
+        worker.finished.connect(lambda w=worker: self._forget_worker("models_worker", w))
+        worker.finished.connect(worker.deleteLater)
+        self.models_worker = worker
+        self._set_fetching(True)
+        self.banner.show_message(
+            t(
+                f"Fetching models from {provider_label(provider)}…",
+                f"جارٍ جلب النماذج من {provider_label(provider, 'ar')}…",
+            ),
+            "info",
+        )
+        self.status_label.setText(t("Fetching model list…", "جارٍ جلب قائمة النماذج…"))
+        worker.start()
+
+    def _set_fetching(self, busy: bool) -> None:
+        self.fetch_models_button.setEnabled(not busy)
+        self.fetch_models_button.setText(
+            t("Fetching…", "جارٍ الجلب…") if busy else t("Fetch models", "جلب النماذج")
+        )
+
+    def _on_models_fetched(self, models: list) -> None:
+        self._set_fetching(False)
+        if not models:
+            self.banner.show_message(
+                t(
+                    "No matching models were found. Try another provider or untick “Free models only”.",
+                    "لم يتم العثور على نماذج مطابقة. جرّب مزوّدًا آخر أو أزل تحديد «النماذج المجانية فقط».",
+                ),
+                "warning",
+            )
+            return
+
+        current = self._model_value()
+        self.api_model_combo.blockSignals(True)
+        self.api_model_combo.clear()
+        self.api_model_combo.addItem(
+            t("Auto — best free model", "تلقائي — أفضل نموذج مجاني"), "auto"
+        )
+        for model in models:
+            index = self.api_model_combo.count()
+            self.api_model_combo.addItem(model.display(), model.id)
+            tooltip = f"{model.name}\n{model.id}"
+            if model.note:
+                tooltip += f"\n{model.note}"
+            if model.context_label:
+                tooltip += f"\n{model.context_label}"
+            self.api_model_combo.setItemData(
+                index, tooltip, Qt.ItemDataRole.ToolTipRole
+            )
+        target = self.api_model_combo.findData(current)
+        if target < 0 and current and current.lower() not in AUTO_MODEL_VALUES:
+            self.api_model_combo.addItem(current, current)
+            target = self.api_model_combo.count() - 1
+        self.api_model_combo.setCurrentIndex(max(0, target))
+        self.api_model_combo.blockSignals(False)
+
+        best = best_free_model(models) or models[0]
+        message = t(
+            f"Found {len(models)} model(s). Best free choice: {best.id}",
+            f"تم العثور على {len(models)} نموذجًا. أفضل خيار مجاني: {best.id}",
+        )
+        self.banner.show_message(message, "success", 9000)
+        self.status_label.setText(message)
+
+    def _on_models_failed(self, message: str) -> None:
+        self._set_fetching(False)
+        self.banner.show_message(message, "error")
+        self.status_label.setText(message)
 
     def _on_language_changed(self, *_args) -> None:
         language = self.language_combo.currentData() or "ar"
@@ -973,7 +1330,7 @@ class TopicTab(QWidget):
     # ------------------------------------------------------------------ #
     def shutdown(self) -> None:
         self._sync_settings()
-        for worker in (self.worker, self.print_worker, self.open_worker):
+        for worker in (self.worker, self.models_worker, self.print_worker, self.open_worker):
             if not self._worker_running(worker):
                 continue
             try:

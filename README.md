@@ -46,6 +46,21 @@ building and printing runs in background threads, so the window never freezes.
   server…). For API mode set the base URL, API key and model name in the Topics
   tab; presets fill in the common values. The same strict JSON prompt and
   parser are used for both sources.
+- **Fetch model names from the provider:** press **Fetch models** to read the
+  live catalogue (OpenRouter, Gemini, or any OpenAI-compatible `/models`
+  endpoint) and pick a model from the list. **Free models only** is on by
+  default, so names such as `nvidia/nemotron-3.5-super-vl:free` are listed
+  without the paid ones.
+- **Automatic best free model:** leave the model on **Auto — best free model**
+  and the app fetches the catalogue, ranks the free chat models (context
+  window, known model families, free status) and uses the best one. If that
+  model is unavailable, the next free model on the same provider is tried
+  before falling back. When the catalogue cannot be fetched it uses the
+  provider's default.
+- **Multiple APIs with automatic fallback:** add more providers under
+  **Fallback providers**. The primary provider is tried first; if it fails
+  (network, quota, invalid key, unparsable reply), the next provider is tried
+  automatically and the successful one is written to the log.
 - Gemini is driven in a persistent Chrome profile; the reply is forced into a
   strict JSON schema and repaired if the model wraps it in text or cuts it off.
 - **Faster loading:** images on Gemini are skipped by default (the page and the
@@ -158,6 +173,20 @@ Keyboard: `Ctrl+F` focuses the search box, `Ctrl+P` prints the selection.
    - **Generate & print directly** — sends the document to the selected printer.
 4. Press **Generate document** (`Ctrl+Enter`).
 
+### AI API mode (OpenRouter / Gemini)
+
+1. Choose **AI API** under **AI source**, pick a preset (OpenRouter or Google
+   Gemini API) and paste the API key.
+2. Keep **Model name** on **Auto — best free model**, or press **Fetch models**
+   to list the provider's live models. With **Free models only** ticked, only
+   free chat models are shown and the best one is marked first.
+3. Optional: add fallback providers. Configure a second provider above, press
+   **Add current**, then return to the first provider. Use **Up**, **Edit** and
+   **Remove** to arrange them. With **If a provider fails, try the next one
+   automatically** enabled, a failed provider is skipped transparently.
+4. Press **Generate document**. The log shows which provider and model produced
+   the result.
+
 Files are saved to `Documents\PrintDesk_Topics\` (change it in Settings) and a
 portable copy goes to `topics\<entered phrase>\` next to the EXE. The filename
 is the topic title plus a timestamp, so nothing is overwritten.
@@ -251,6 +280,8 @@ PrintDeskStudio/
    │  ├─ sheet_render.py       # grid geometry, preview, print, PDF
    │  ├─ printers.py           # enumeration + DEVMODE colour/paper guard
    │  ├─ gemini.py             # prompt, page automation, retries
+   │  ├─ ai_api.py             # OpenAI-compatible client + provider fallback
+   │  ├─ ai_models.py          # model catalogues + best-free ranking
    │  ├─ topic_parse.py        # robust JSON extraction/repair
    │  ├─ library.py            # portable images/topics library + fuzzy match
    │  ├─ docx_builder.py       # formatted .docx (RTL aware)

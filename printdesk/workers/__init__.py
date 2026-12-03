@@ -191,6 +191,41 @@ class TopicWorker(BaseWorker):
 GeminiWorker = TopicWorker
 
 
+class ModelsWorker(BaseWorker):
+    """Fetch the free model catalogue without blocking the GUI."""
+
+    completed = Signal(object)           # list[ModelInfo]
+
+    def __init__(
+        self,
+        base: str,
+        api_key: str = "",
+        *,
+        timeout: float = 25.0,
+        free_only: bool = True,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.base = base
+        self.api_key = api_key
+        self.timeout = timeout
+        self.free_only = free_only
+
+    def work(self) -> None:
+        from ..core.ai_models import fetch_models
+
+        models = fetch_models(
+            self.base,
+            self.api_key,
+            timeout=self.timeout,
+            free_only=self.free_only,
+        )
+        if self.is_cancelled():
+            raise WorkerCancelled()
+        self.completed.emit(models)
+
+
+
 class SaveImagesWorker(BaseWorker):
     """Copy the selected images into the local library next to the EXE."""
 
